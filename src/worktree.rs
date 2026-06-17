@@ -183,6 +183,28 @@ pub(crate) fn is_dirty_worktree_remove_error(message: &str) -> bool {
         && lower.contains("use --force to delete it")
 }
 
+/// Git writes progress (e.g. `Preparing worktree (new branch 'x')`) to stderr
+/// before the line that actually explains a failure. The create/remove dialogs
+/// only have room for a single line, so surface the failing line (`fatal:` /
+/// `error:`) instead of the leading progress noise. Falls back to the last
+/// non-empty line, or `None` when there is no non-empty output.
+fn salient_git_error(output: &str) -> Option<String> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines
+        .iter()
+        .rev()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("fatal:") || lower.starts_with("error:")
+        })
+        .or_else(|| lines.last())
+        .map(|line| line.to_string())
+}
+
 #[cfg(windows)]
 pub(crate) fn worktree_dirty_remove_message(path: &Path) -> String {
     format!(
@@ -251,9 +273,11 @@ pub(crate) fn run_worktree_command(command: &WorktreeCommand) -> Result<(), Stri
         return Ok(());
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let message = if stderr.is_empty() { stdout } else { stderr };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let message = salient_git_error(&stderr)
+        .or_else(|| salient_git_error(&stdout))
+        .unwrap_or_default();
     Err(if message.is_empty() {
         format!("{} failed with status {}", command.program, output.status)
     } else {
@@ -641,6 +665,52 @@ prunable stale
         assert!(!is_dirty_worktree_remove_error(
             "fatal: '/w/herdr' contains a locked worktree, use --force only if you know why"
         ));
+    }
+
+    #[test]
+    fn salient_git_error_surfaces_fatal_line_over_progress() {
+        let stderr =
+            "Preparing worktree (new branch 'x')\nfatal: a branch named 'x' already exists";
+        assert_eq!(
+            salient_git_error(stderr).as_deref(),
+            Some("fatal: a branch named 'x' already exists")
+        );
+    }
+
+    #[test]
+    fn salient_git_error_falls_back_to_last_line_then_none() {
+        assert_eq!(
+            salient_git_error("Preparing worktree (new branch 'x')\nsome trailing note").as_deref(),
+            Some("some trailing note")
+        );
+        assert_eq!(salient_git_error("   \n\n").as_deref(), None);
+    }
+
+    #[test]
+    fn run_worktree_add_surfaces_fatal_when_branch_exists() {
+        let repo = create_committed_repo("worktree-dup-branch-repo");
+        let branch = "worktree/dup-branch";
+
+        let first = unique_temp_path("worktree-dup-first");
+        let add_first = build_worktree_add_new_branch_command(&repo, &first, branch, "HEAD");
+        run_worktree_command(&add_first).unwrap();
+
+        let second = unique_temp_path("worktree-dup-second");
+        let add_second = build_worktree_add_new_branch_command(&repo, &second, branch, "HEAD");
+        let err = run_worktree_command(&add_second).unwrap_err();
+
+        assert!(
+            err.contains("already exists"),
+            "expected the fatal line, got: {err}"
+        );
+        assert!(
+            !err.starts_with("Preparing worktree"),
+            "must not surface the leading progress line, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        let _ = std::fs::remove_dir_all(repo);
     }
 
     #[test]
